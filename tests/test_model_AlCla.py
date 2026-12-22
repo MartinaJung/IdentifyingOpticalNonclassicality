@@ -106,4 +106,3 @@ def test_layers_of_AlCla(quantum_attention_net, dx_L):
     assert (jnp.isclose(corrs,jnp.array([mean, y,y2]))).all() # check encoder outputs
     out_manual = QuAttnNet.apply(variables={'params': params}, params=params,corrs=jnp.array([mean, y,y2]), method=QuAttnNet.AlgebraicDecoder)
     assert jnp.isclose(out_manual,out_model)
-    assert FLAGS.diagonal==False

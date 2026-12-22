@@ -132,3 +132,38 @@ def test_get_prediction_distribution(get_train_ds15,optimizer_state, regu, suppr
     assert len(cl_preds)+len(noncl_preds) == len(train_ds['labels'])
     encoder_out, preds, true_labels = get_predictions_and_encoder_outputs(QuAttnNet,params, train_ds, regu, suppress_k)
     assert len(preds) == len(cl_preds)+len(noncl_preds)
+
+
+def test_get_train_val_test_set():
+    ds5 = get_h5py_ds("./datasets/ds15_8Bin/ds15_8Bin_train_1kshots.npz")
+    n = len(ds5['labels'])
+    train_ds, val_ds, test_ds = get_train_val_test_set(ds5, rng, 0.6, 0.2)
+    assert len(train_ds['labels']) == int(0.6*n)
+    assert len(val_ds['labels']) == int(0.2*n)
+    assert len(train_ds['labels']) + len(val_ds['labels']) + len(test_ds['labels']) == n
+    for d in (train_ds, val_ds, test_ds):
+        assert len(d['images']) == len(d['labels'])
+    # disjoint and complete: every sample ends up in exactly one set
+    all_imgs = np.concatenate([np.array(d['images']) for d in (train_ds, val_ds, test_ds)])
+    assert np.array_equal(np.sort(all_imgs, axis=0), np.sort(np.array(ds5['images']), axis=0))
+    with pytest.raises(ValueError):
+        get_train_val_test_set(ds5, rng, 0.8, 0.3)
+
+
+def test_train_test_epoch_val_phase_and_batch_size(optimizer_state):
+    from absl.testing import flagsaver
+    ds5 = get_h5py_ds("./datasets/ds15_8Bin/ds15_8Bin_train_1kshots.npz")
+    train_ds, val_ds, test_ds = get_train_val_test_set(ds5, rng, 0.6, 0.2)
+    opt, state, params, QuAttnNet = optimizer_state
+    # 'val' phase evaluates without updating, identical to 'test' on the same data
+    val_loss, val_acc = train_test_epoch(opt, state, QuAttnNet, params, val_ds, rng, 'val', 0., 0.)
+    val_loss2, val_acc2 = train_test_epoch(opt, state, QuAttnNet, params, val_ds, rng, 'test', 0., 0.)
+    assert np.isclose(val_loss, val_loss2) and np.isclose(val_acc, val_acc2)
+    # a batch size dividing the training set must not break the evaluation of val/test sets of other size
+    # (the 60% training set has 29 samples, a prime number -> cut it to 28 = 7 minibatches of 4)
+    train_ds = {'images': train_ds['images'][:28], 'labels': train_ds['labels'][:28]}
+    assert len(val_ds['labels']) % 4 != 0
+    with flagsaver.flagsaver(batch_size=4):
+        _, _, train_loss, _ = train_test_epoch(opt, state, QuAttnNet, params, train_ds, rng, 'train', 0., 0.)
+        train_test_epoch(opt, state, QuAttnNet, params, val_ds, rng, 'val', 0., 0.)
+        train_test_epoch(opt, state, QuAttnNet, params, test_ds, rng, 'test', 0., 0.)
