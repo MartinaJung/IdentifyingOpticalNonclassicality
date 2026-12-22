@@ -105,6 +105,30 @@ def get_train_test_set(ds:dict, rng:jnp.array, ratio:float) -> (dict, dict):
     test_dataset = {'images': test_images, 'labels': test_labels}
     return train_dataset, test_dataset
 
+def get_train_val_test_set(ds:dict, rng:jnp.array, train_ratio:float=0.6, val_ratio:float=0.2) -> (dict, dict, dict):
+    """ Random split of ds into train / validation / test set.
+        The test set contains the remaining 1 - train_ratio - val_ratio of the samples.
+    """
+    if train_ratio <= 0 or val_ratio < 0 or train_ratio + val_ratio >= 1:
+        raise ValueError("Need train_ratio > 0, val_ratio >= 0 and train_ratio + val_ratio < 1")
+    ds_size = len(ds['images'])
+    perm = jax.random.permutation(rng, ds_size)
+    n_train, n_val = int(train_ratio*ds_size), int(val_ratio*ds_size)
+    idx = {'train': perm[:n_train], 'val': perm[n_train:n_train+n_val], 'test': perm[n_train+n_val:]}
+    train_ds, val_ds, test_ds = ({'images': [ds['images'][i] for i in idx[k]],
+                                  'labels': [ds['labels'][i] for i in idx[k]]} for k in ('train','val','test'))
+    return train_ds, val_ds, test_ds
+
+def get_batch_size(train_ds_size:int) -> int:
+    """ FLAGS.batch_size == 0 -> full-batch gradient descent (batch = whole training set).
+        Otherwise FLAGS.batch_size has to divide the size of the training set.
+    """
+    batch_size = FLAGS.batch_size if FLAGS.batch_size > 0 else train_ds_size
+    if train_ds_size % batch_size != 0:
+        raise ValueError(f"batch_size={batch_size} does not divide the training set size {train_ds_size}. "
+                         "Use FLAGS.batch_size=0 for full-batch gradient descent.")
+    return batch_size
+
 def train_test_epoch(opt, state, 
                     QuAttnNet, 
                     params:dict, 
@@ -113,13 +137,12 @@ def train_test_epoch(opt, state,
                     phase:str, 
                     regularization_strength:float, 
                     suppressing_k:float):
-    """ If phase =='test'
+    """ If phase =='test' or phase =='val'
             output: loss, accuracy
         If phase =='train'
             output: state, loss, accuracy
     """
     train_ds_size = len(train_ds['images'])
-    num_minibatches = train_ds_size//FLAGS.batch_size
     perm = jax.random.permutation(rng, train_ds_size)
     images_reshuffled = jnp.array(train_ds['images'])[perm]
     labels_reshuffled = jnp.array(train_ds['labels'])[perm]
@@ -128,8 +151,10 @@ def train_test_epoch(opt, state,
     
     v_apply = jax.vmap(apply_model, in_axes=(None,0,0,None,None,None), out_axes=0)
     if phase == 'train':
-        img_batches = jnp.reshape(images_reshuffled, (num_minibatches, FLAGS.batch_size, -1, FLAGS.shots))
-        labels_batches = jnp.reshape(labels_reshuffled, (num_minibatches, FLAGS.batch_size, -1,))
+        batch_size = get_batch_size(train_ds_size) # only the training set is batched
+        num_minibatches = train_ds_size//batch_size
+        img_batches = jnp.reshape(images_reshuffled, (num_minibatches, batch_size, -1, FLAGS.shots))
+        labels_batches = jnp.reshape(labels_reshuffled, (num_minibatches, batch_size, -1,))
         for img, labels_batch in zip(img_batches, labels_batches):
             grads, loss, accuracy, logits = v_apply(params, img, labels_batch, QuAttnNet,regularization_strength, suppressing_k)
             # average gradients
@@ -153,7 +178,7 @@ def train_test_epoch(opt, state,
         train_accuracy = np.mean(epoch_accuracy)
         return state, params, train_loss, train_accuracy
     
-    elif phase == 'test':
+    elif phase in ('test', 'val'): # evaluation only, no parameter update
         for idx, img in enumerate(images_reshuffled):
             _, loss, accuracy, logits = apply_model(params, img, labels_reshuffled[idx], QuAttnNet,regularization_strength, suppressing_k)
             epoch_loss.append(loss)
