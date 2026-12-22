@@ -1,5 +1,5 @@
 import numpy as np
-import jax, h5py, sys
+import jax, h5py, sys, os
 import jax.numpy as jnp
 from absl import flags, app
 from flax import linen as nn
@@ -24,40 +24,40 @@ plt.rcParams['font.family'] = "serif"
 #
 ######################################
 
-def load_datasets(current_ds:str)->(dict,dict):
+def load_datasets(current_ds:str, seed:int=0)->(dict,dict,dict):
+    """ Loads the dataset and splits it randomly (60/20/20) into train, validation and test set.
+        The seed only controls the split; initialization and training keep their fixed keys.
+    """
     DATASET_PATH = "datasets/" + current_ds
     DATAFILE = f'/{current_ds}_train_{int(FLAGS.shots/1000)}kshots.npz'
     ds = get_h5py_ds(DATASET_PATH+DATAFILE)
-    train_ds, test_ds = get_train_test_set(ds, rng, 0.8)
+    train_ds, val_ds, test_ds = get_train_val_test_set(ds, jax.random.PRNGKey(seed), 0.6, 0.2)
     if jnp.shape(jnp.array(train_ds['images']))[1]!= FLAGS.modes:
         num_modes_ds = jnp.shape(jnp.array(train_ds["images"]))[1]
         raise Exception(f'Please set FLAGS.modes to {num_modes_ds}')
-    if len(train_ds["labels"]) != FLAGS.batch_size:
-        raise Exception(f'To implement Batch Gradient Descent, set FLAGS.batch_size to {len(train_ds["labels"])}')
-    return train_ds, test_ds
+    return train_ds, val_ds, test_ds
 
 def initialize_model():
     QuAttnNet = PreSymbolicRegressionNet(num_modes=FLAGS.modes, 
                                         num_layers=FLAGS.num_encode_layers)
-    layer_dims = list(map(int, FLAGS.layer_dims))
     opt, state, params = create_train_state(init_rng, QuAttnNet,
                             num_modes=FLAGS.modes,
                             num_layers=FLAGS.num_encode_layers,
                             learning_rate=FLAGS.learning_rate)
     return opt, state, params, QuAttnNet
 
-def save_train_test_ds_as_hdf5(current_ds:str):
+def save_train_test_ds_as_hdf5(current_ds:str, train_ds:dict, val_ds:dict, test_ds:dict, seed:int=0):
     SAVENAME = 'saved_params/' + current_ds + '/train_test_' + current_ds + \
-        f"_M{FLAGS.shots}.hdf5"
+        f"_M{FLAGS.shots}_SEED{seed}.hdf5"
+    os.makedirs(os.path.dirname(SAVENAME), exist_ok=True)
     try:
         with h5py.File(SAVENAME, "x") as f:
-            f.create_dataset("train_ds/images", data = train_ds['images'])
-            f.create_dataset("train_ds/labels", data = train_ds['labels'])
-            f.create_dataset("test_ds/images", data = test_ds['images'])
-            f.create_dataset("test_ds/labels", data = test_ds['labels'])
-        print('Saved train and test dataset in:', SAVENAME)
-    except:
-        print('Train and test dataset already exist. Won\'t save them again.')
+            for name, ds in (('train_ds', train_ds), ('val_ds', val_ds), ('test_ds', test_ds)):
+                f.create_dataset(f"{name}/images", data = ds['images'])
+                f.create_dataset(f"{name}/labels", data = ds['labels'])
+        print('Saved train, validation and test dataset in:', SAVENAME)
+    except FileExistsError:
+        print('Train, validation and test dataset already exist. Won\'t save them again.')
     return 0
 
 ######################################
@@ -66,35 +66,35 @@ def save_train_test_ds_as_hdf5(current_ds:str):
 #
 ######################################
 
-#def save_encoder_outputs_and_predictions(QuAttnNet, params, train_ds, current_ds, regularization, suppress_k, *FILENAME):
-#    doc = {"SHOTS": FLAGS.shots, "MINIBATCH_SIZE": FLAGS.batch_size,
-#        "MODES": FLAGS.modes, "LEARNING_RATE": FLAGS.learning_rate,
-#        "NUM_ENCODE_LAYERS": FLAGS.num_encode_layers,
-#        "REGULARIZATION": regularization, "SUPPRESSING_K": suppress_k}
-#    doc.update({"DECODER_LAYER_DIMS": FLAGS.layer_dims})
-#    layer_dims = '_'.join(FLAGS.layer_dims)
-#    enc_outputs, preds_unnorm, true_labels = get_predictions_and_encoder_outputs(QuAttnNet,params, train_ds, regularization, suppress_k)
-#    SAVING_PATH = "PolynomialRegression/EncoderOutputsAndModelsPrediction/" \
-#            + current_ds + f"/{FLAGS.num_encode_layers}el/{int(FLAGS.shots/1000)}kshots"
-#    if len(FILENAME) == 0:
-#        FILENAME = f"/InputForSymbolicRegressionRGZN{regularization}_M{FLAGS.shots}_epochs{FLAGS.epochs}"\
-#            + f"_BatchGD_lr{FLAGS.learning_rate}_{layer_dims}.hdf5"
-#    else:
-#        FILENAME=FILENAME[0]
-#    with h5py.File(SAVING_PATH + FILENAME, "w") as f:
-#        f.create_dataset("encoder_corrs", data=enc_outputs)
-#        f.create_dataset("predictions", data=preds_unnorm)
-#        f.create_dataset("true_labels", data=true_labels)
-#        f.create_dataset("best_epoch", data=FLAGS.epochs)
-#        f.attrs["DIAGONAL_ENCODER"]=FLAGS.diagonal
-#        f.attrs.update(doc)
-#    print('saved inputs for polynomial regression in', FILENAME)
-#
-#    SAVING_PATH = "saved_params/" + current_ds + f"/{FLAGS.num_encode_layers}el/{int(FLAGS.shots/1000)}kshots" \
-#            + "/dense_decoder"
-#    RESULTS_FILENAME = f"/Results_{current_ds}_RGZN{regularization}_BatchGD_lr{FLAGS.learning_rate}"\
-#            + f"_{int(FLAGS.shots/1000)}kshots_BestTrainEpoch_{layer_dims}.hdf5"
-#    return 0
+def save_encoder_outputs_and_predictions(QuAttnNet, params, train_ds, current_ds, regularization, suppress_k, *FILENAME, seed:int=0):
+    doc = {"SHOTS": FLAGS.shots, "MINIBATCH_SIZE": get_batch_size(len(train_ds['labels'])),
+        "MODES": FLAGS.modes, "LEARNING_RATE": FLAGS.learning_rate,
+        "NUM_ENCODE_LAYERS": FLAGS.num_encode_layers,
+        "REGULARIZATION": regularization, "SUPPRESSING_K": suppress_k, "SEED": seed}
+    doc.update({"DECODER_LAYER_DIMS": FLAGS.layer_dims})
+    layer_dims = '_'.join(map(str, FLAGS.layer_dims))
+    enc_outputs, preds_unnorm, true_labels = get_predictions_and_encoder_outputs(QuAttnNet,params, train_ds, regularization, suppress_k)
+    SAVING_PATH = "PolynomialRegression/EncoderOutputsAndModelsPrediction/" \
+            + current_ds + f"/{FLAGS.num_encode_layers}el/{int(FLAGS.shots/1000)}kshots"
+    if len(FILENAME) == 0:
+        FILENAME = f"/InputForSymbolicRegressionRGZN{regularization}_SEED{seed}_M{FLAGS.shots}_epochs{FLAGS.epochs}"\
+            + f"_BatchGD_lr{FLAGS.learning_rate}_{layer_dims}.hdf5"
+    else:
+        FILENAME=FILENAME[0]
+    os.makedirs(SAVING_PATH, exist_ok=True)
+    with h5py.File(SAVING_PATH + FILENAME, "w") as f:
+        f.create_dataset("encoder_corrs", data=enc_outputs)
+        f.create_dataset("predictions", data=preds_unnorm)
+        f.create_dataset("true_labels", data=true_labels)
+        f.create_dataset("best_epoch", data=FLAGS.epochs)
+        f.attrs.update(doc)
+    print('saved inputs for polynomial regression in', FILENAME)
+
+    SAVING_PATH = "saved_params/" + current_ds + f"/{FLAGS.num_encode_layers}el/{int(FLAGS.shots/1000)}kshots" \
+            + "/dense_decoder"
+    RESULTS_FILENAME = f"/Results_{current_ds}_RGZN{regularization}_BatchGD_lr{FLAGS.learning_rate}"\
+            + f"_{int(FLAGS.shots/1000)}kshots_BestTrainEpoch_{layer_dims}.hdf5"
+    return 0
 
 #def save_predictions(params:dict,
 #                    permu:jnp.array, 
@@ -126,7 +126,6 @@ def save_train_test_ds_as_hdf5(current_ds:str):
 #        f.create_dataset("cl_accuracy", data=round(classical_accuracy,4))
 #        f.create_dataset("ncl_accuracy", data=round(nonclassical_accuracy,4))
 #        f.create_dataset("best_epoch", data=FLAGS.epochs)
-#        f.attrs["DIAGONAL_ENCODER"]=FLAGS.diagonal
 #        f.attrs.update(doc)
 #    print(f'Saved accuracy and best epoch in {RESULTS_FILENAME}')
 #    return 0
@@ -137,40 +136,50 @@ def save_train_test_ds_as_hdf5(current_ds:str):
 #
 ######################################
 
-def main_training(rng,opt,state,params,QuAttnNet, epochs, train_ds, test_ds,regularization, suppress_k):
-    accuracy_on_train_set = []
-    accuracy_on_test_set  = []
-    loss_train_set        = []
-    loss_test_set         = []
-    cl_accracy            = []
-    ncl_accracy           = []
-    lr_scale_history = []
+def main_training(rng,opt,state,params,QuAttnNet, epochs, train_ds, test_ds,regularization, suppress_k, val_ds=None) -> dict:
+    """ Trains for `epochs` epochs and evaluates every 5th epoch.
+        returns dict with
+            'params', 'state',
+            'accuracy': {'train','val','test'}  # arrays, one value per recorded epoch ('val' only if val_ds is given)
+            'loss':     {'train','val','test'}
+            'cl_accuracy', 'ncl_accuracy', 'lr_scale',
+            'recorded_epochs'
+    """
+    datasets = {'val': val_ds, 'test': test_ds}
+    datasets = {k: v for k, v in datasets.items() if v is not None}
+    history = {'accuracy': {k: [] for k in ['train', *datasets]},
+               'loss':     {k: [] for k in ['train', *datasets]}}
+    cl_accuracy, ncl_accuracy, lr_scale_history, recorded_epochs = [], [], [], []
 
     for epoch in range(1, epochs + 1):
         rng, input_rng = jax.random.split(rng)
 
         state, params, train_loss, train_accuracy = train_test_epoch(opt, state, QuAttnNet,params,train_ds, input_rng,
                                             'train', regularization, suppress_k)
-        test_loss, test_accuracy = train_test_epoch(opt, state, QuAttnNet,params, test_ds, input_rng, 
-                                            'test', regularization, suppress_k)
 
         if epoch % 5 == 0:
-            accuracy_on_train_set.append(train_accuracy)
-            accuracy_on_test_set.append(test_accuracy)
-            loss_train_set.append(train_loss)
-            loss_test_set.append(test_loss)
+            recorded_epochs.append(epoch)
+            history['accuracy']['train'].append(train_accuracy)
+            history['loss']['train'].append(train_loss)
+            for name, ds in datasets.items():
+                loss, accuracy = train_test_epoch(opt, state, QuAttnNet, params, ds, input_rng,
+                                                  name, regularization, suppress_k)
+                history['loss'][name].append(loss)
+                history['accuracy'][name].append(accuracy)
             lr_scale = optax.tree.get(state, "scale")
             lr_scale_history.append(lr_scale)
 
             class_pred, non_class_pred = get_prediction_distribution(QuAttnNet,params, train_ds, regularization, suppress_k)
-            classical_acc = jnp.sum(class_pred < 0.500)/len(class_pred)
-            nonclassical_acc = jnp.sum(non_class_pred > 0.500)/len(non_class_pred)
-            cl_accracy.append(classical_acc)
-            ncl_accracy.append(nonclassical_acc)
-            if epoch % 5 == 0:
-                print(f'epoch {epoch} train accuracy: {train_accuracy}, test accuracy: {test_accuracy}, lr scale: {optax.tree.get(state, 'scale')}')
+            cl_accuracy.append(jnp.sum(class_pred < 0.500)/len(class_pred))
+            ncl_accuracy.append(jnp.sum(non_class_pred > 0.500)/len(non_class_pred))
+            print(f"epoch {epoch} accuracy: " + ", ".join(f"{k} {history['accuracy'][k][-1]:.4f}" for k in history['accuracy'])
+                  + f", lr scale: {lr_scale}")
     print(f'Finished with epochs!')
-    return params, state, jnp.array(cl_accracy), jnp.array(ncl_accracy), jnp.array(loss_train_set), jnp.array(loss_test_set)
+    return {'params': params, 'state': state,
+            'accuracy': {k: jnp.array(v) for k, v in history['accuracy'].items()},
+            'loss':     {k: jnp.array(v) for k, v in history['loss'].items()},
+            'cl_accuracy': jnp.array(cl_accuracy), 'ncl_accuracy': jnp.array(ncl_accuracy),
+            'lr_scale': lr_scale_history, 'recorded_epochs': jnp.array(recorded_epochs)}
 
 ###########################################
 #
@@ -183,33 +192,26 @@ def main_training(rng,opt,state,params,QuAttnNet, epochs, train_ds, test_ds,regu
 if __name__ == "__main__":
     Current_dataset= sys.argv[1]
     regularization = float(sys.argv[2])
-    if len(sys.argv) < 4:
-        suppress_k = 0.0
-    else:
-        suppress_k = float(sys.argv[3])
+    suppress_k = float(sys.argv[3]) if len(sys.argv) > 3 else 0.0
+    seed = int(sys.argv[4]) if len(sys.argv) > 4 else 0 # seed of the train/val/test split
     print('the regularization is: {}'.format(regularization))
     print('the suppressing factor is: {}'.format(suppress_k))
+    print('the seed of the train/val/test split is: {}'.format(seed))
 
-    train_ds, test_ds = load_datasets(Current_dataset)
-    save_train_test_ds_as_hdf5(Current_dataset)
+    train_ds, val_ds, test_ds = load_datasets(Current_dataset, seed)
+    save_train_test_ds_as_hdf5(Current_dataset, train_ds, val_ds, test_ds, seed)
     opt, state, params, QuAttnNet = initialize_model()
     print(f'parameters have shapes:', jax.tree_util.tree_map(lambda x: x.shape, params))
 
-    params, state, cl_accracy, ncl_accracy, loss_train, loss_test = main_training(
-                                                        rng, 
-                                                        opt, 
-                                                        state, 
-                                                        params, 
-                                                        QuAttnNet,
-                                                        FLAGS.epochs, 
-                                                        train_ds, 
-                                                        test_ds,
-                                                        regularization,
-                                                        suppress_k)
+    results = main_training(rng, opt, state, params, QuAttnNet, FLAGS.epochs,
+                            train_ds, test_ds, regularization, suppress_k, val_ds=val_ds)
+    params, state = results['params'], results['state']
     best_epoch = FLAGS.epochs
-    classical_accuracy = cl_accracy[int(best_epoch/5)-1]
-    nonclassical_accuracy = ncl_accracy[int(best_epoch/5)-1]
+    classical_accuracy = results['cl_accuracy'][-1]
+    nonclassical_accuracy = results['ncl_accuracy'][-1]
+    print(f"final accuracy (train/val/test): "
+          f"{results['accuracy']['train'][-1]:.4f} / {results['accuracy']['val'][-1]:.4f} / {results['accuracy']['test'][-1]:.4f}")
     print(f'classical accuracy: {classical_accuracy}')
     print(f'nonclassical accuracy: {nonclassical_accuracy}\n')
 
-    #save_encoder_outputs_and_predictions(QuAttnNet, params, train_ds, Current_dataset, regularization, suppress_k)
+    save_encoder_outputs_and_predictions(QuAttnNet, params, train_ds, Current_dataset, regularization, suppress_k, seed=seed)
